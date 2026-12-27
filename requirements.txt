@@ -1,0 +1,3 @@
+# Direct dependency only (pinned to the installed version).
+# Avoids locking Windows-only transitive packages like colorama in a small Milestone 1 repo.
+pytest==9.2.0
