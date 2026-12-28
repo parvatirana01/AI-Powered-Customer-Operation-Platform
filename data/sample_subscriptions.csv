@@ -1,0 +1,7 @@
+subscription_id,customer_id,billing_cycle,amount,status,start_date,end_date
+sub-201,cus-101,annual,12000.00,active,2025-09-12,
+sub-202,cus-102,monthly,499.00,active,2025-10-03,
+sub-203,cus-103,annual,18500.00,paused,2025-11-20,2026-05-20
+sub-204,cus-104,monthly,99.95,active,2026-01-05,
+sub-205,cus-105,monthly,299.00,churned,2026-02-18,2026-06-30
+sub-206,cus-106,monthly,0.00,trial,2026-03-01,

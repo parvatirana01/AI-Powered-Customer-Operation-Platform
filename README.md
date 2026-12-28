@@ -4,15 +4,26 @@
 
 Customer operations teams juggle support tickets, billing inquiries, account issues, and recurring escalations across disconnected tools. Manually triaging requests, spotting trends, and checking service health slows response times and obscures root causes. This platform aims to provide a reliable, testable foundation for automating customer operations workflows and turning operational signals into actionable intelligence.
 
-## Current Milestone: Milestone 2 — Domain Model
+## Current Milestone: Milestone 3 — Ingestion (CSV & JSON)
 
-Milestone 1 established the project skeleton, health helper, test runner, dependency manifest, and Git setup. Milestone 2 introduces validated, self-contained domain models and tests:
+Milestone 1 established the project skeleton, health helper, test runner, and Git setup. Milestone 2 added validated domain models (`Customer`, `Subscription`, `SupportTicket`, `UsageMetric`). Milestone 3 adds fault-tolerant CSV and JSON import/export backed by shared parsing helpers:
 
-- `app/domain/exceptions.py`: `DomainError`, `InvalidEntityError`, `InvalidSubscriptionError`
-- `app/domain/models.py`: `Customer`, `Subscription`, `SupportTicket`, and `UsageMetric` with supporting enums
-- `tests/test_domain.py`: parametrized unit tests for happy paths, validation boundaries, revenue calculations, ticket aging, and immutability
+- `app/ingestion/models.py`: `RowError` and generic `IngestionResult[T]`
+- `app/ingestion/parsers.py`: shared parsing and serialization helpers (single source of truth for CSV and JSON)
+- `app/ingestion/csv_io.py`: UTF-8/BOM CSV import/export for `Customer` and `Subscription`
+- `app/ingestion/json_io.py`: JSON list import/export for `Customer` and `Subscription`
+- `data/`: sample CSV datasets (`sample_customers.csv`, `sample_subscriptions.csv`)
+- `tests/test_ingestion.py`: import/export, error quarantine, idempotency, BOM, JSON validation, and round-trip tests
 
-### Domain Rules
+### Milestone 3 Ingestion Rules
+
+- **Idempotency:** Duplicate IDs (`customer_id` for customers, `subscription_id` for subscriptions) are skipped and counted in `skipped_duplicates`. An ID is only recorded as seen **after** a row passes parsing and domain validation, so a malformed row never blocks a later valid record with the same ID.
+- **CSV Rules:** Files are read with `utf-8-sig` (handling optional UTF-8 BOM `\ufeff`). Missing required headers or empty files raise `IngestionValidationError`. `RowError.row_number` uses spreadsheet numbering starting at `2` (row `1` is the header). Enum fields (`tier`, `billing_cycle`, `status`) are matched case-insensitively.
+- **Optional `end_date`:** In subscription CSVs (and JSON), `end_date` is optional—blank strings (`""`, whitespace), missing keys, or `null` become `None`.
+- **JSON Rules:** Malformed JSON (`json.JSONDecodeError`) or a non-list root value fails fast with `IngestionValidationError`. Non-dict list elements and invalid records are quarantined into `RowError`, where `row_number` is the **1-indexed list position**.
+- **Strict JSON `amount` Rule:** Monetary amounts accept decimal strings (e.g. `"99.95"`) or integers (e.g. `1200`), and export as strings for lossless round-trips. Raw JSON floats (e.g. `99.95`) and booleans are **rejected** into `RowError`—raw floats are never passed to `Decimal(...)` to avoid binary floating-point precision bugs.
+
+### Milestone 2 Domain Rules
 
 - **MRR & ARR (`Subscription`):** Only `ACTIVE` subscriptions contribute recurring revenue (`TRIAL`, `PAUSED`, and `CHURNED` return `0.00`). Active subscriptions require `amount > 0`. Monetary values are `Decimal` (finite, non-negative) rounded with `ROUND_HALF_UP` to 2 decimal places (`MONTHLY`: `mrr = amount`, `arr = amount * 12`; `ANNUAL`: `mrr = amount / 12`, `arr = amount`).
 - **UTC Timestamps:** Every domain `datetime` field and `as_of` argument must be timezone-aware with UTC offset `+00:00` (naive and non-UTC datetimes raise `InvalidEntityError`).
@@ -26,13 +37,23 @@ Milestone 1 established the project skeleton, health helper, test runner, depend
 ├── app/
 │   ├── __init__.py
 │   ├── health.py
-│   └── domain/
+│   ├── domain/
+│   │   ├── __init__.py
+│   │   ├── exceptions.py
+│   │   └── models.py
+│   └── ingestion/
 │       ├── __init__.py
-│       ├── exceptions.py
-│       └── models.py
+│       ├── csv_io.py
+│       ├── json_io.py
+│       ├── models.py
+│       └── parsers.py
+├── data/
+│   ├── sample_customers.csv
+│   └── sample_subscriptions.csv
 ├── tests/
 │   ├── test_domain.py
-│   └── test_health.py
+│   ├── test_health.py
+│   └── test_ingestion.py
 ├── .gitignore
 ├── README.md
 └── requirements.txt

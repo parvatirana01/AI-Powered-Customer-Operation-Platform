@@ -1,0 +1,7 @@
+customer_id,name,tier,created_at
+cus-101,Acme Logistics,enterprise,2025-09-12T08:30:00Z
+cus-102,BrightPath Retail,growth,2025-10-03T14:15:00Z
+cus-103,Northwind Health,enterprise,2025-11-20T09:00:00Z
+cus-104,PixelCraft Studio,starter,2026-01-05T11:45:00Z
+cus-105,Summit FinTech,growth,2026-02-18T16:20:00Z
+cus-106,Harbor Coffee Co.,starter,2026-03-01T07:10:00Z
