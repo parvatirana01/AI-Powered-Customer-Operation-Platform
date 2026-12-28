@@ -41,8 +41,6 @@ With the virtual environment activated:
 python -m app.intelligence.cli
 ```
 
-### Milestone 3 Ingestion Overview
-
 ### Milestone 3 Ingestion Rules
 
 - **Idempotency:** Duplicate IDs (`customer_id` for customers, `subscription_id` for subscriptions) are skipped and counted in `skipped_duplicates`. An ID is only recorded as seen **after** a row passes parsing and domain validation, so a malformed row never blocks a later valid record with the same ID.
