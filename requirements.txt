@@ -1,3 +1,5 @@
-# Direct dependency only (pinned to the installed version).
-# Avoids locking Windows-only transitive packages like colorama in a small Milestone 1 repo.
+# Direct dependencies only (pinned to the installed versions).
+# Avoids locking Windows-only transitive packages like colorama in requirements.txt.
 pytest==9.2.0
+sqlalchemy==2.1.10
+alembic==1.20.1

@@ -4,14 +4,53 @@
 
 Customer operations teams juggle support tickets, billing inquiries, account issues, and recurring escalations across disconnected tools. Manually triaging requests, spotting trends, and checking service health slows response times and obscures root causes. This platform aims to provide a reliable, testable foundation for automating customer operations workflows and turning operational signals into actionable intelligence.
 
-## Current Milestone: Milestone 4 — Health Scoring Engine & Portfolio Summary
+## Current Milestone: Milestone 5 — Persistence (SQLAlchemy & Alembic)
 
-Milestone 1 established the project skeleton, health helper, test runner, and Git setup. Milestone 2 added validated domain models (`Customer`, `Subscription`, `SupportTicket`, `UsageMetric`). Milestone 3 added fault-tolerant CSV and JSON ingestion backed by shared parsers. Milestone 4 introduces a deterministic customer health scoring engine, portfolio ranking, and a runnable summary CLI:
+Milestone 1 established the project skeleton, health helper, and Git setup. Milestone 2 added validated domain models. Milestone 3 added fault-tolerant CSV/JSON ingestion. Milestone 4 added the deterministic health scoring engine and portfolio summary CLI. Milestone 5 adds relational persistence with SQLAlchemy 2.0, Alembic migrations, and idempotent repositories:
 
-- `app/intelligence/models.py`: `ChurnRisk` (`LOW`, `MEDIUM`, `CRITICAL`) and frozen `HealthReport`
-- `app/intelligence/engine.py`: composable scoring helpers, `evaluate_customer_health`, and `evaluate_portfolio`
-- `app/intelligence/cli.py`: runnable summary script (`python -m app.intelligence.cli`) using `data/sample_*.csv`
-- `tests/test_intelligence.py`: unit, boundary, isolation, determinism, `metric_name` filtering, portfolio sorting, and CLI smoke tests
+- `app/db/config.py`: reads `DATABASE_URL` from the environment (default `sqlite:///./data/customer_ops.db`)
+- `app/db/session.py`: engine factory enabling `PRAGMA foreign_keys=ON` for every SQLite connection
+- `app/db/models.py`: SQLAlchemy 2.0 `DeclarativeBase` schema for all 6 tables using `Numeric` (never `Float`)
+- `app/db/repositories.py`: ORM ↔ domain mappers with UTC normalization (`_as_utc`), idempotent `save_health_report`, chronological `list_health_history`, and idempotent `seed_from_csv`
+- `migrations/`: Alembic environment (`render_as_batch=True`, dynamic `DATABASE_URL`) and initial schema migration
+- `tests/test_db_schema.py` & `tests/test_db_repositories.py`: constraint, round-trip, idempotency, and Alembic upgrade/downgrade/upgrade tests
+
+### Milestone 5 Database Schema (6 Tables)
+
+| Table | Key Constraints & Notes |
+| --- | --- |
+| `customers` | PK `customer_id`; `tier` check; non-empty `name` check |
+| `subscriptions` | PK `subscription_id`; FK → `customers` (`CASCADE`); `Numeric(12, 2)` `amount`; non-negative, cycle, status, date-range, and active-positive checks; indexes on `customer_id` and `status` |
+| `support_tickets` | PK `ticket_id`; FK → `customers` (`CASCADE`); priority, status, and `resolved_at` consistency checks; index on `(customer_id, status)` |
+| `usage_metrics` | PK `id`; FK → `customers` (`CASCADE`); `Numeric(18, 4)` `value`; non-empty `metric_name` & non-negative checks; index on `(customer_id, metric_name, recorded_at)` |
+| `health_snapshots` | PK `id`; FK → `customers` (`CASCADE`); `UniqueConstraint(customer_id, as_of)`; `0 <= score <= 100`; `Numeric(12, 2)` `active_mrr` & `Numeric(10, 2)` `usage_change_pct`; JSON text arrays for `sla_breached_ticket_ids` and `reasons` |
+| `automation_logs` | PK `id`; FK → `customers` (`CASCADE`); `UniqueConstraint(dedupe_key)`; status & non-empty checks; index on `(customer_id, created_at)` |
+
+### Environment Configuration & Alembic Commands
+
+Copy `.env.example` to `.env` (gitignored) or export `DATABASE_URL` in your shell:
+
+```powershell
+# Apply all migrations (creates ./data/customer_ops.db by default)
+alembic upgrade head
+
+# Roll back all migrations
+alembic downgrade base
+
+# Generate a new migration after model changes
+alembic revision --autogenerate -m "describe change"
+```
+
+### Switching from SQLite to PostgreSQL
+
+The schema and repositories use portable SQLAlchemy types (`Numeric`, `DateTime(timezone=True)`, `Date`, `String`, `Text`) with no SQLite-only column types:
+
+1. Install a PostgreSQL driver (e.g., `python -m pip install "psycopg[binary]"`).
+2. Set `DATABASE_URL` (see `.env.example`):
+   ```text
+   DATABASE_URL=postgresql+psycopg://user:password@localhost:5432/customer_ops
+   ```
+3. Run `alembic upgrade head` against the PostgreSQL database.
 
 ### Milestone 4 Scoring Table
 
@@ -63,6 +102,12 @@ python -m app.intelligence.cli
 ├── app/
 │   ├── __init__.py
 │   ├── health.py
+│   ├── db/
+│   │   ├── __init__.py
+│   │   ├── config.py
+│   │   ├── models.py
+│   │   ├── repositories.py
+│   │   └── session.py
 │   ├── domain/
 │   │   ├── __init__.py
 │   │   ├── exceptions.py
@@ -81,12 +126,19 @@ python -m app.intelligence.cli
 ├── data/
 │   ├── sample_customers.csv
 │   └── sample_subscriptions.csv
+├── migrations/
+│   ├── env.py
+│   └── versions/
 ├── tests/
+│   ├── test_db_repositories.py
+│   ├── test_db_schema.py
 │   ├── test_domain.py
 │   ├── test_health.py
 │   ├── test_ingestion.py
 │   └── test_intelligence.py
+├── .env.example
 ├── .gitignore
+├── alembic.ini
 ├── README.md
 └── requirements.txt
 ```
