@@ -8,3 +8,7 @@ class InvalidEntityError(DomainError):
 
 class InvalidSubscriptionError(DomainError):
     pass
+
+
+class IngestionValidationError(DomainError):
+    pass
