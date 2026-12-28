@@ -4,16 +4,42 @@
 
 Customer operations teams juggle support tickets, billing inquiries, account issues, and recurring escalations across disconnected tools. Manually triaging requests, spotting trends, and checking service health slows response times and obscures root causes. This platform aims to provide a reliable, testable foundation for automating customer operations workflows and turning operational signals into actionable intelligence.
 
-## Current Milestone: Milestone 3 — Ingestion (CSV & JSON)
+## Current Milestone: Milestone 4 — Health Scoring Engine & Portfolio Summary
 
-Milestone 1 established the project skeleton, health helper, test runner, and Git setup. Milestone 2 added validated domain models (`Customer`, `Subscription`, `SupportTicket`, `UsageMetric`). Milestone 3 adds fault-tolerant CSV and JSON import/export backed by shared parsing helpers:
+Milestone 1 established the project skeleton, health helper, test runner, and Git setup. Milestone 2 added validated domain models (`Customer`, `Subscription`, `SupportTicket`, `UsageMetric`). Milestone 3 added fault-tolerant CSV and JSON ingestion backed by shared parsers. Milestone 4 introduces a deterministic customer health scoring engine, portfolio ranking, and a runnable summary CLI:
 
-- `app/ingestion/models.py`: `RowError` and generic `IngestionResult[T]`
-- `app/ingestion/parsers.py`: shared parsing and serialization helpers (single source of truth for CSV and JSON)
-- `app/ingestion/csv_io.py`: UTF-8/BOM CSV import/export for `Customer` and `Subscription`
-- `app/ingestion/json_io.py`: JSON list import/export for `Customer` and `Subscription`
-- `data/`: sample CSV datasets (`sample_customers.csv`, `sample_subscriptions.csv`)
-- `tests/test_ingestion.py`: import/export, error quarantine, idempotency, BOM, JSON validation, and round-trip tests
+- `app/intelligence/models.py`: `ChurnRisk` (`LOW`, `MEDIUM`, `CRITICAL`) and frozen `HealthReport`
+- `app/intelligence/engine.py`: composable scoring helpers, `evaluate_customer_health`, and `evaluate_portfolio`
+- `app/intelligence/cli.py`: runnable summary script (`python -m app.intelligence.cli`) using `data/sample_*.csv`
+- `tests/test_intelligence.py`: unit, boundary, isolation, determinism, `metric_name` filtering, portfolio sorting, and CLI smoke tests
+
+### Milestone 4 Scoring Table
+
+Scores start at `BASE_SCORE = 100`, subtract **all applicable penalties** (stacking additively), and clamp to `[0, 100]`:
+
+| Signal | Condition / Constant | Deduction |
+| --- | --- | --- |
+| Subscription posture *(no `ACTIVE` sub)* | `PAUSED_ONLY_PENALTY` (`PAUSED` present) | `-25` |
+| Subscription posture *(no `ACTIVE` sub)* | `CHURNED_ONLY_PENALTY` (`CHURNED` present) | `-45` |
+| Subscription posture *(no `ACTIVE` sub)* | `NO_ACTIVE_SUB_PENALTY` (`TRIAL` or none) | `-10` |
+| Usage drop velocity *(7-day window)* | `usage_change_pct <= -50.0` (`USAGE_DROP_SEVERE_PENALTY`) | `-30` |
+| Usage drop velocity *(7-day window)* | `usage_change_pct <= -25.0` (`USAGE_DROP_MODERATE_PENALTY`) | `-15` |
+| Open P1 tickets (`OPEN` / `IN_PROGRESS`) | per ticket (`OPEN_P1_PENALTY`) | `-20` |
+| Open P2 tickets (`OPEN` / `IN_PROGRESS`) | per ticket (`OPEN_P2_PENALTY`) | `-5` |
+| Active SLA breaches (`OPEN` / `IN_PROGRESS`) | per breached ticket (`SLA_BREACH_PENALTY`) | `-15` |
+
+- **Risk Bands:** `score >= 80` → `LOW`, `60–79` → `MEDIUM`, `score < 60` → `CRITICAL` (aligned with the Milestone 7 alert threshold).
+- **Usage Window Rule:** Half-open intervals prevent double-counting boundary events — previous baseline `(as_of - 2w, as_of - w]`, current `(as_of - w, as_of]`. Missing/zero baseline returns `None`. Pass `metric_name` to isolate a single signal (e.g., `active_seats` vs `api_calls`).
+- **SLA Thresholds:** `P1 = 4h`, `P2 = 24h`, `P3 = 72h`, `P4 = 168h` via `ticket.age_hours(as_of)`. Only currently open/in-progress tickets created on or before `as_of` count as live SLA breaches.
+- **Portfolio Sort Order:** Risk severity (`CRITICAL` → `MEDIUM` → `LOW`), then `active_mrr` descending, then `customer_id` ascending.
+
+### Running the Portfolio Summary CLI
+
+With the virtual environment activated:
+
+```powershell
+python -m app.intelligence.cli
+```
 
 ### Milestone 3 Ingestion Rules
 
@@ -41,19 +67,25 @@ Milestone 1 established the project skeleton, health helper, test runner, and Gi
 │   │   ├── __init__.py
 │   │   ├── exceptions.py
 │   │   └── models.py
-│   └── ingestion/
+│   ├── ingestion/
+│   │   ├── __init__.py
+│   │   ├── csv_io.py
+│   │   ├── json_io.py
+│   │   ├── models.py
+│   │   └── parsers.py
+│   └── intelligence/
 │       ├── __init__.py
-│       ├── csv_io.py
-│       ├── json_io.py
-│       ├── models.py
-│       └── parsers.py
+│       ├── cli.py
+│       ├── engine.py
+│       └── models.py
 ├── data/
 │   ├── sample_customers.csv
 │   └── sample_subscriptions.csv
 ├── tests/
 │   ├── test_domain.py
 │   ├── test_health.py
-│   └── test_ingestion.py
+│   ├── test_ingestion.py
+│   └── test_intelligence.py
 ├── .gitignore
 ├── README.md
 └── requirements.txt
