@@ -15,11 +15,16 @@ from app.domain.models import (
     TicketStatus,
     UsageMetric,
 )
+from app.intelligence.cli import (
+    build_sample_portfolio_reports,
+    format_portfolio_summary,
+)
 from app.intelligence.engine import (
     classify_churn_risk,
     compute_active_mrr,
     compute_usage_change_pct,
     evaluate_customer_health,
+    evaluate_portfolio,
     find_sla_breached_tickets,
 )
 from app.intelligence.models import ChurnRisk
@@ -296,3 +301,96 @@ def test_non_utc_as_of_raises() -> None:
     for bad_as_of in (naive, non_utc):
         with pytest.raises(InvalidEntityError):
             evaluate_customer_health(_customer(), [], [], [], bad_as_of)
+
+
+def test_usage_change_pct_filters_by_metric_name() -> None:
+    metrics = [
+        # Huge spike in api_calls would hide the drop if unfiltered
+        _metric(100, days_ago=10, metric_name="api_calls"),
+        _metric(1000, days_ago=2, metric_name="api_calls"),
+        # Severe drop in active_seats
+        _metric(50, days_ago=10, metric_name="active_seats"),
+        _metric(20, days_ago=2, metric_name="active_seats"),
+    ]
+
+    assert compute_usage_change_pct(metrics, AS_OF) > 0
+    assert compute_usage_change_pct(metrics, AS_OF, metric_name="active_seats") == -60.0
+
+    report = evaluate_customer_health(
+        _customer(), [_sub()], [], metrics, AS_OF, metric_name="active_seats"
+    )
+    assert report.usage_change_pct == -60.0
+    assert report.score == 70
+    assert report.churn_risk is ChurnRisk.MEDIUM
+
+
+def test_evaluate_portfolio_empty_customers() -> None:
+    assert evaluate_portfolio([], [], [], [], AS_OF) == []
+
+    with pytest.raises(InvalidEntityError):
+        evaluate_portfolio([], [], [], [], datetime(2026, 4, 15, 12, 0))
+
+
+def test_evaluate_portfolio_sorts_by_risk_mrr_desc_and_id() -> None:
+    c_low_small = _customer("cus-low-small")
+    c_low_big = _customer("cus-low-big")
+    c_med_b = _customer("cus-med-b")
+    c_med_a = _customer("cus-med-a")
+    c_crit_low_mrr = _customer("cus-crit-low")
+    c_crit_high_mrr = _customer("cus-crit-high")
+
+    subs = [
+        _sub("s1", "cus-low-small", amount="100.00"),
+        _sub("s2", "cus-low-big", amount="900.00"),
+        _sub("s3", "cus-med-b", amount="400.00"),
+        _sub("s4", "cus-med-a", amount="400.00"),
+        _sub("s5", "cus-crit-low", amount="200.00"),
+        _sub("s6", "cus-crit-high", amount="1500.00"),
+    ]
+    tickets = [
+        # CRITICAL (100 - 20 - 15 - 30 = 35) for both critical customers
+        _ticket("t-c1", "cus-crit-low", hours_ago=8.0),
+        _ticket("t-c2", "cus-crit-high", hours_ago=8.0),
+    ]
+    metrics = [
+        # Severe drop for both critical customers
+        _metric(100, days_ago=10, customer_id="cus-crit-low"),
+        _metric(40, days_ago=2, customer_id="cus-crit-low"),
+        _metric(100, days_ago=10, customer_id="cus-crit-high"),
+        _metric(40, days_ago=2, customer_id="cus-crit-high"),
+        # Severe drop (score 70 -> MEDIUM) for both medium customers with tied MRR
+        _metric(100, days_ago=10, customer_id="cus-med-b"),
+        _metric(40, days_ago=2, customer_id="cus-med-b"),
+        _metric(100, days_ago=10, customer_id="cus-med-a"),
+        _metric(40, days_ago=2, customer_id="cus-med-a"),
+    ]
+
+    reports = evaluate_portfolio(
+        [c_low_small, c_med_b, c_crit_low_mrr, c_low_big, c_med_a, c_crit_high_mrr],
+        subs,
+        tickets,
+        metrics,
+        AS_OF,
+    )
+
+    assert [r.customer_id for r in reports] == [
+        "cus-crit-high",
+        "cus-crit-low",
+        "cus-med-a",
+        "cus-med-b",
+        "cus-low-big",
+        "cus-low-small",
+    ]
+
+
+def test_cli_summary_runs_end_to_end_on_sample_data() -> None:
+    reports = build_sample_portfolio_reports()
+    assert len(reports) == 6
+    assert reports[0].churn_risk is ChurnRisk.CRITICAL
+    assert reports[0].customer_id == "cus-101"
+
+    table = format_portfolio_summary(reports)
+    assert "CUSTOMER" in table
+    assert "cus-101" in table
+    assert "CRITICAL" in table
+    assert "$1,000.00" in table

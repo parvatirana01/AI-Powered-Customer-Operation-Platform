@@ -11,6 +11,7 @@ from app.domain.models import (
     TicketPriority,
     TicketStatus,
     UsageMetric,
+    _ensure_non_empty,
     _ensure_utc,
 )
 from app.intelligence.models import ChurnRisk, HealthReport
@@ -48,6 +49,11 @@ PAUSED_ONLY_PENALTY = 25
 NO_ACTIVE_SUB_PENALTY = 10
 
 _OPEN_TICKET_STATUSES = {TicketStatus.OPEN, TicketStatus.IN_PROGRESS}
+_RISK_SORT_ORDER: dict[ChurnRisk, int] = {
+    ChurnRisk.CRITICAL: 0,
+    ChurnRisk.MEDIUM: 1,
+    ChurnRisk.LOW: 2,
+}
 
 
 def compute_active_mrr(subscriptions: Sequence[Subscription]) -> Decimal:
@@ -59,6 +65,7 @@ def compute_usage_change_pct(
     metrics: Sequence[UsageMetric],
     as_of: datetime,
     window_days: int = 7,
+    metric_name: str | None = None,
 ) -> float | None:
     """Compare usage in the latest window against the immediately preceding window.
 
@@ -66,12 +73,16 @@ def compute_usage_change_pct(
     - Previous window: (as_of - 2*window_days, as_of - window_days]
     - Current window:  (as_of - window_days, as_of]
 
+    When `metric_name` is provided, only events matching that metric are aggregated.
     Returns None when there is no baseline activity (no prior events or zero total).
     Negative percentages indicate a drop in usage.
     """
     _ensure_utc(as_of, "as_of")
     if isinstance(window_days, bool) or not isinstance(window_days, int) or window_days <= 0:
         raise InvalidEntityError("window_days must be a positive integer")
+    if metric_name is not None:
+        _ensure_non_empty(metric_name, "metric_name")
+        metrics = [m for m in metrics if m.metric_name == metric_name]
 
     window = timedelta(days=window_days)
     current_start = as_of - window
@@ -137,6 +148,7 @@ def evaluate_customer_health(
     tickets: Sequence[SupportTicket],
     metrics: Sequence[UsageMetric],
     as_of: datetime,
+    metric_name: str | None = None,
 ) -> HealthReport:
     """Evaluate a deterministic health report for a single customer at `as_of`.
 
@@ -150,7 +162,9 @@ def evaluate_customer_health(
     customer_metrics = [m for m in metrics if m.customer_id == customer.customer_id]
 
     active_mrr = compute_active_mrr(customer_subs)
-    usage_change_pct = compute_usage_change_pct(customer_metrics, as_of)
+    usage_change_pct = compute_usage_change_pct(
+        customer_metrics, as_of, metric_name=metric_name
+    )
     breached_tickets = find_sla_breached_tickets(customer_tickets, as_of)
     breached_ids = tuple(ticket.ticket_id for ticket in breached_tickets)
 
@@ -224,3 +238,35 @@ def evaluate_customer_health(
         sla_breached_ticket_ids=breached_ids,
         reasons=tuple(reasons),
     )
+
+
+def evaluate_portfolio(
+    customers: Sequence[Customer],
+    subscriptions: Sequence[Subscription],
+    tickets: Sequence[SupportTicket],
+    metrics: Sequence[UsageMetric],
+    as_of: datetime,
+    metric_name: str | None = None,
+) -> list[HealthReport]:
+    """Score every customer and sort by risk (CRITICAL->LOW), MRR desc, customer_id asc."""
+    _ensure_utc(as_of, "as_of")
+
+    reports = [
+        evaluate_customer_health(
+            customer=customer,
+            subscriptions=subscriptions,
+            tickets=tickets,
+            metrics=metrics,
+            as_of=as_of,
+            metric_name=metric_name,
+        )
+        for customer in customers
+    ]
+    reports.sort(
+        key=lambda report: (
+            _RISK_SORT_ORDER[report.churn_risk],
+            -report.active_mrr,
+            report.customer_id,
+        )
+    )
+    return reports
