@@ -10,11 +10,22 @@ from app.domain.models import (
     CustomerTier,
     Subscription,
     SubscriptionStatus,
+    SupportTicket,
+    TicketPriority,
+    TicketStatus,
+    UsageMetric,
 )
+from app.intelligence.models import ChurnRisk, HealthReport
 
 
 def _format_decimal(value: Decimal) -> str:
     return str(Decimal(value).quantize(Decimal("0.01")))
+
+
+def _format_metric_value(value: Decimal | int) -> str:
+    if isinstance(value, int):
+        return str(value)
+    return format(value.normalize(), "f")
 
 
 class CustomerCreate(BaseModel):
@@ -87,3 +98,103 @@ class SubscriptionResponse(BaseModel):
             mrr=subscription.mrr,
             arr=subscription.arr,
         )
+
+
+class TicketCreate(BaseModel):
+    ticket_id: str
+    customer_id: str
+    priority: TicketPriority
+    status: TicketStatus
+    created_at: datetime
+    resolved_at: datetime | None = None
+
+
+class TicketResponse(BaseModel):
+    ticket_id: str
+    customer_id: str
+    priority: TicketPriority
+    status: TicketStatus
+    created_at: datetime
+    resolved_at: datetime | None
+
+    @classmethod
+    def from_domain(cls, ticket: SupportTicket) -> "TicketResponse":
+        return cls(
+            ticket_id=ticket.ticket_id,
+            customer_id=ticket.customer_id,
+            priority=ticket.priority,
+            status=ticket.status,
+            created_at=ticket.created_at,
+            resolved_at=ticket.resolved_at,
+        )
+
+
+class UsageMetricCreate(BaseModel):
+    customer_id: str
+    metric_name: str
+    value: Decimal | int
+    recorded_at: datetime
+
+    @field_validator("value", mode="before")
+    @classmethod
+    def reject_float_and_bool_value(cls, value: Any) -> Any:
+        if isinstance(value, (bool, float)):
+            raise ValueError(
+                "value must be a decimal string or integer (raw float/bool rejected)"
+            )
+        return value
+
+
+class UsageMetricResponse(BaseModel):
+    customer_id: str
+    metric_name: str
+    value: Decimal | int
+    recorded_at: datetime
+
+    @field_serializer("value")
+    def serialize_value(self, value: Decimal | int) -> str:
+        return _format_metric_value(value)
+
+    @classmethod
+    def from_domain(cls, metric: UsageMetric) -> "UsageMetricResponse":
+        return cls(
+            customer_id=metric.customer_id,
+            metric_name=metric.metric_name,
+            value=metric.value,
+            recorded_at=metric.recorded_at,
+        )
+
+
+class HealthReportResponse(BaseModel):
+    customer_id: str
+    as_of: datetime
+    score: int
+    churn_risk: ChurnRisk
+    active_mrr: Decimal
+    usage_change_pct: float | None
+    open_p1_count: int
+    sla_breached_ticket_ids: list[str]
+    reasons: list[str]
+
+    @field_serializer("active_mrr")
+    def serialize_mrr(self, value: Decimal) -> str:
+        return _format_decimal(value)
+
+    @classmethod
+    def from_domain(cls, report: HealthReport) -> "HealthReportResponse":
+        return cls(
+            customer_id=report.customer_id,
+            as_of=report.as_of,
+            score=report.score,
+            churn_risk=report.churn_risk,
+            active_mrr=report.active_mrr,
+            usage_change_pct=report.usage_change_pct,
+            open_p1_count=report.open_p1_count,
+            sla_breached_ticket_ids=list(report.sla_breached_ticket_ids),
+            reasons=list(report.reasons),
+        )
+
+
+class HealthSnapshotSaveResponse(BaseModel):
+    created: bool
+    report: HealthReportResponse

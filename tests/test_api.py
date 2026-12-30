@@ -180,3 +180,220 @@ def test_create_subscription_invalid_returns_422(
     payload = _subscription_payload(**overrides)  # type: ignore[arg-type]
     response = client.post("/api/v1/subscriptions", json=payload)
     assert response.status_code == 422
+
+
+def _ticket_payload(
+    ticket_id: str = "tkt-1",
+    customer_id: str = "cus-1",
+    priority: str = "P1",
+    status: str = "open",
+    created_at: str = "2026-04-15T06:00:00Z",
+    resolved_at: str | None = None,
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "ticket_id": ticket_id,
+        "customer_id": customer_id,
+        "priority": priority,
+        "status": status,
+        "created_at": created_at,
+    }
+    if resolved_at is not None:
+        payload["resolved_at"] = resolved_at
+    return payload
+
+
+def test_ticket_crud_and_error_cases(client: TestClient) -> None:
+    # Missing customer -> 404
+    assert client.post("/api/v1/tickets", json=_ticket_payload()).status_code == 404
+
+    client.post("/api/v1/customers", json=_customer_payload("cus-1"))
+    client.post("/api/v1/customers", json=_customer_payload("cus-2", "Beta"))
+
+    # Create open P1 -> 201
+    created = client.post("/api/v1/tickets", json=_ticket_payload())
+    assert created.status_code == 201
+    assert created.json()["ticket_id"] == "tkt-1"
+
+    # Duplicate -> 409
+    assert client.post("/api/v1/tickets", json=_ticket_payload()).status_code == 409
+
+    # Create resolved ticket for cus-2
+    resolved = client.post(
+        "/api/v1/tickets",
+        json=_ticket_payload(
+            "tkt-2",
+            "cus-2",
+            priority="P2",
+            status="resolved",
+            created_at="2026-04-15T04:00:00Z",
+            resolved_at="2026-04-15T06:00:00Z",
+        ),
+    )
+    assert resolved.status_code == 201
+
+    # Filter by ?customer_id=
+    cus_2_tickets = client.get("/api/v1/tickets?customer_id=cus-2")
+    assert cus_2_tickets.status_code == 200
+    assert [t["ticket_id"] for t in cus_2_tickets.json()] == ["tkt-2"]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"priority": "P9"},
+        {"status": "resolved", "resolved_at": None},
+        {"status": "open", "resolved_at": "2026-04-15T08:00:00Z"},
+        {"created_at": "2026-04-15T06:00:00"},
+    ],
+)
+def test_create_ticket_invalid_returns_422(
+    client: TestClient, overrides: dict[str, object]
+) -> None:
+    client.post("/api/v1/customers", json=_customer_payload())
+    response = client.post("/api/v1/tickets", json=_ticket_payload(**overrides))  # type: ignore[arg-type]
+    assert response.status_code == 422
+
+
+def test_usage_metric_crud_filters_and_validation(client: TestClient) -> None:
+    metric_payload = {
+        "customer_id": "cus-1",
+        "metric_name": "active_seats",
+        "value": "12.5",
+        "recorded_at": "2026-04-10T12:00:00Z",
+    }
+    # Missing customer -> 404
+    assert client.post("/api/v1/metrics", json=metric_payload).status_code == 404
+
+    client.post("/api/v1/customers", json=_customer_payload("cus-1"))
+    created = client.post("/api/v1/metrics", json=metric_payload)
+    assert created.status_code == 201
+    assert created.json()["value"] == "12.5"
+    assert isinstance(created.json()["value"], str)
+
+    client.post(
+        "/api/v1/metrics",
+        json={
+            "customer_id": "cus-1",
+            "metric_name": "api_calls",
+            "value": 100,
+            "recorded_at": "2026-04-12T12:00:00Z",
+        },
+    )
+
+    filtered = client.get("/api/v1/metrics?customer_id=cus-1&metric_name=active_seats")
+    assert filtered.status_code == 200
+    assert len(filtered.json()) == 1
+    assert filtered.json()[0]["metric_name"] == "active_seats"
+
+
+@pytest.mark.parametrize(
+    "bad_value, recorded_at",
+    [
+        (12.5, "2026-04-10T12:00:00Z"),
+        (True, "2026-04-10T12:00:00Z"),
+        (-1, "2026-04-10T12:00:00Z"),
+        ("NaN", "2026-04-10T12:00:00Z"),
+        (10, "2026-04-10T12:00:00"),
+    ],
+)
+def test_create_usage_metric_invalid_returns_422(
+    client: TestClient, bad_value: object, recorded_at: str
+) -> None:
+    client.post("/api/v1/customers", json=_customer_payload())
+    response = client.post(
+        "/api/v1/metrics",
+        json={
+            "customer_id": "cus-1",
+            "metric_name": "active_seats",
+            "value": bad_value,
+            "recorded_at": recorded_at,
+        },
+    )
+    assert response.status_code == 422
+
+
+def test_customer_health_snapshots_history_and_portfolio_ranking(
+    client: TestClient,
+) -> None:
+    as_of = "2026-04-15T12:00:00Z"
+
+    # Missing customer -> 404
+    assert client.get(f"/api/v1/customers/missing/health?as_of={as_of}").status_code == 404
+    assert client.post(f"/api/v1/customers/missing/health/snapshots?as_of={as_of}").status_code == 404
+    assert client.get("/api/v1/customers/missing/health/history").status_code == 404
+
+    # Seed two customers: cus-risk (CRITICAL, $500 MRR) and cus-healthy (LOW, $100 MRR)
+    client.post("/api/v1/customers", json=_customer_payload("cus-risk", "Risk Co"))
+    client.post("/api/v1/customers", json=_customer_payload("cus-healthy", "Healthy Co"))
+    client.post(
+        "/api/v1/subscriptions",
+        json=_subscription_payload("sub-risk", "cus-risk", "monthly", "500.00"),
+    )
+    client.post(
+        "/api/v1/subscriptions",
+        json=_subscription_payload("sub-healthy", "cus-healthy", "monthly", "100.00"),
+    )
+    client.post(
+        "/api/v1/tickets",
+        json=_ticket_payload("tkt-breach", "cus-risk", created_at="2026-04-15T06:00:00Z"),
+    )
+    # Severe drop (-60%) on active_seats for cus-risk
+    client.post(
+        "/api/v1/metrics",
+        json={
+            "customer_id": "cus-risk",
+            "metric_name": "active_seats",
+            "value": 100,
+            "recorded_at": "2026-04-05T12:00:00Z",
+        },
+    )
+    client.post(
+        "/api/v1/metrics",
+        json={
+            "customer_id": "cus-risk",
+            "metric_name": "active_seats",
+            "value": 40,
+            "recorded_at": "2026-04-13T12:00:00Z",
+        },
+    )
+
+    # Pure GET health endpoint
+    health_resp = client.get(
+        f"/api/v1/customers/cus-risk/health?as_of={as_of}&metric_name=active_seats"
+    )
+    assert health_resp.status_code == 200
+    health_body = health_resp.json()
+    assert health_body["score"] == 35
+    assert health_body["churn_risk"] == "critical"
+    assert health_body["active_mrr"] == "500.00"
+    assert isinstance(health_body["active_mrr"], str)
+    assert health_body["sla_breached_ticket_ids"] == ["tkt-breach"]
+
+    # Non-UTC as_of -> 422
+    bad_tz = client.get("/api/v1/customers/cus-risk/health?as_of=2026-04-15T12:00:00")
+    assert bad_tz.status_code == 422
+
+    # Idempotent snapshot persistence: 201 first time, 200 on replay
+    snap_1 = client.post(
+        f"/api/v1/customers/cus-risk/health/snapshots?as_of={as_of}&metric_name=active_seats"
+    )
+    assert snap_1.status_code == 201
+    assert snap_1.json()["created"] is True
+
+    snap_2 = client.post(
+        f"/api/v1/customers/cus-risk/health/snapshots?as_of={as_of}&metric_name=active_seats"
+    )
+    assert snap_2.status_code == 200
+    assert snap_2.json()["created"] is False
+
+    # History contains exactly 1 snapshot
+    history = client.get("/api/v1/customers/cus-risk/health/history")
+    assert history.status_code == 200
+    assert len(history.json()) == 1
+    assert history.json()[0]["score"] == 35
+
+    # Portfolio ranked CRITICAL -> LOW
+    portfolio = client.get(f"/api/v1/portfolio/health?as_of={as_of}&metric_name=active_seats")
+    assert portfolio.status_code == 200
+    assert [r["customer_id"] for r in portfolio.json()] == ["cus-risk", "cus-healthy"]
+

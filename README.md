@@ -4,16 +4,44 @@
 
 Customer operations teams juggle support tickets, billing inquiries, account issues, and recurring escalations across disconnected tools. Manually triaging requests, spotting trends, and checking service health slows response times and obscures root causes. This platform aims to provide a reliable, testable foundation for automating customer operations workflows and turning operational signals into actionable intelligence.
 
-## Current Milestone: Milestone 5 — Persistence (SQLAlchemy & Alembic)
+## Current Milestone: Milestone 6 — REST API (FastAPI)
 
-Milestone 1 established the project skeleton, health helper, and Git setup. Milestone 2 added validated domain models. Milestone 3 added fault-tolerant CSV/JSON ingestion. Milestone 4 added the deterministic health scoring engine and portfolio summary CLI. Milestone 5 adds relational persistence with SQLAlchemy 2.0, Alembic migrations, and idempotent repositories:
+Milestones 1–5 built the foundation, domain models, CSV/JSON ingestion, deterministic health scoring engine, and SQLAlchemy/Alembic persistence layer. Milestone 6 exposes the full platform over a typed FastAPI REST API with strict decimal/UTC validation and interactive OpenAPI docs:
 
-- `app/db/config.py`: reads `DATABASE_URL` from the environment (default `sqlite:///./data/customer_ops.db`)
-- `app/db/session.py`: engine factory enabling `PRAGMA foreign_keys=ON` for every SQLite connection
-- `app/db/models.py`: SQLAlchemy 2.0 `DeclarativeBase` schema for all 6 tables using `Numeric` (never `Float`)
-- `app/db/repositories.py`: ORM ↔ domain mappers with UTC normalization (`_as_utc`), idempotent `save_health_report`, chronological `list_health_history`, and idempotent `seed_from_csv`
-- `migrations/`: Alembic environment (`render_as_batch=True`, dynamic `DATABASE_URL`) and initial schema migration
-- `tests/test_db_schema.py` & `tests/test_db_repositories.py`: constraint, round-trip, idempotency, and Alembic upgrade/downgrade/upgrade tests
+- `app/main.py`: FastAPI app, `DomainError` → `422` handler, `GET /health`, and `/api/v1` router
+- `app/api/deps.py`: `get_db()` session lifecycle dependency
+- `app/api/schemas.py`: Pydantic v2 schemas serializing money/metrics as strings and rejecting raw JSON floats/booleans
+- `app/api/routes.py`: customer, subscription, ticket, metric, health evaluation, snapshot history, and portfolio endpoints
+- `tests/test_api.py`: `TestClient` suite using `app.dependency_overrides[get_db]` against in-memory SQLite (`StaticPool`)
+
+### Milestone 6 API Endpoints
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| `GET` | `/health` | Reuses `app/health.py`'s `get_health_status()` |
+| `POST` | `/api/v1/customers` | `201` created, `409` duplicate, `422` invalid |
+| `GET` | `/api/v1/customers` | List all customers |
+| `GET` | `/api/v1/customers/{customer_id}` | `200` or `404` |
+| `POST` | `/api/v1/subscriptions` | `201` (returns string `amount`, `mrr`, `arr`), `404` missing customer, `409` duplicate, `422` invalid/float |
+| `GET` | `/api/v1/subscriptions` | Optional `?customer_id=` filter |
+| `POST` | `/api/v1/tickets` | `201`, `404` missing customer, `409` duplicate, `422` invalid |
+| `GET` | `/api/v1/tickets` | Optional `?customer_id=` filter |
+| `POST` | `/api/v1/metrics` | `201`, `404` missing customer, `422` invalid/float/bool |
+| `GET` | `/api/v1/metrics` | Optional `?customer_id=` and `?metric_name=` filters |
+| `GET` | `/api/v1/customers/{customer_id}/health` | Live deterministic score (optional `as_of`, `metric_name`) |
+| `POST` | `/api/v1/customers/{customer_id}/health/snapshots` | Evaluate and persist idempotently (`201` new, `200` replay) |
+| `GET` | `/api/v1/customers/{customer_id}/health/history` | Chronological saved snapshots |
+| `GET` | `/api/v1/portfolio/health` | Ranked portfolio (`CRITICAL` → `LOW`, MRR desc, ID asc) |
+
+### Running the API Server
+
+With the virtual environment activated (and migrations applied via `alembic upgrade head`):
+
+```powershell
+uvicorn app.main:app --reload
+```
+
+Interactive Swagger UI is served at `http://127.0.0.1:8000/docs`.
 
 ### Milestone 5 Database Schema (6 Tables)
 
@@ -102,6 +130,12 @@ python -m app.intelligence.cli
 ├── app/
 │   ├── __init__.py
 │   ├── health.py
+│   ├── main.py
+│   ├── api/
+│   │   ├── __init__.py
+│   │   ├── deps.py
+│   │   ├── routes.py
+│   │   └── schemas.py
 │   ├── db/
 │   │   ├── __init__.py
 │   │   ├── config.py
@@ -130,6 +164,7 @@ python -m app.intelligence.cli
 │   ├── env.py
 │   └── versions/
 ├── tests/
+│   ├── test_api.py
 │   ├── test_db_repositories.py
 │   ├── test_db_schema.py
 │   ├── test_domain.py
