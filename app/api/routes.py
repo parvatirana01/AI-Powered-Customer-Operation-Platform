@@ -10,10 +10,15 @@ from fastapi import (
 )
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.api.deps import get_db, get_notifier, get_session_factory
+from app.ai.client import LLMClient
+from app.ai.service import answer_customer_question, generate_customer_brief
+from app.api.deps import get_db, get_llm_client, get_notifier, get_session_factory
 from app.api.schemas import (
+    AskRequest,
+    AskResponse,
     AutomationEvaluateResponse,
     AutomationLogResponse,
+    CustomerBriefResponse,
     CustomerCreate,
     CustomerResponse,
     HealthReportResponse,
@@ -398,3 +403,54 @@ def get_automation_logs(
             db, customer_id=customer_id, status=status
         )
     ]
+
+
+@router.post(
+    "/ai/ask",
+    response_model=AskResponse,
+)
+def ask_ai(
+    payload: AskRequest,
+    db: Session = Depends(get_db),
+    llm_client: LLMClient | None = Depends(get_llm_client),
+) -> AskResponse:
+    answer = answer_customer_question(
+        db=db,
+        customer_id=payload.customer_id,
+        question=payload.question,
+        as_of=_resolve_as_of(payload.as_of),
+        llm_client=llm_client,
+        metric_name=payload.metric_name,
+    )
+    if answer is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Customer '{payload.customer_id}' not found",
+        )
+    return AskResponse.from_domain(answer)
+
+
+@router.get(
+    "/ai/customers/{customer_id}/brief",
+    response_model=CustomerBriefResponse,
+)
+def get_ai_customer_brief(
+    customer_id: str,
+    as_of: datetime | None = None,
+    metric_name: str | None = None,
+    db: Session = Depends(get_db),
+    llm_client: LLMClient | None = Depends(get_llm_client),
+) -> CustomerBriefResponse:
+    brief = generate_customer_brief(
+        db=db,
+        customer_id=customer_id,
+        as_of=_resolve_as_of(as_of),
+        llm_client=llm_client,
+        metric_name=metric_name,
+    )
+    if brief is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Customer '{customer_id}' not found",
+        )
+    return CustomerBriefResponse.from_domain(brief)

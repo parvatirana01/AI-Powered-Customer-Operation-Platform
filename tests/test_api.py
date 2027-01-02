@@ -1,5 +1,6 @@
 from collections.abc import Generator
 
+import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -7,7 +8,7 @@ import pytest
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.api.deps import get_db, get_notifier, get_session_factory
+from app.api.deps import get_db, get_llm_client, get_notifier, get_session_factory
 from app.automation.models import AutomationEvent
 from app.db.models import Base
 from app.db.session import create_db_engine
@@ -570,4 +571,111 @@ def test_api_automation_logs_filters(tmp_path: Path) -> None:
     finally:
         app.dependency_overrides.clear()
         db_engine.dispose()
+
+
+def test_ai_ask_and_brief_endpoints(client: TestClient) -> None:
+    as_of = "2026-04-15T12:00:00Z"
+
+    # Missing customer -> 404
+    assert (
+        client.post(
+            "/api/v1/ai/ask",
+            json={"customer_id": "missing", "question": "Status?", "as_of": as_of},
+        ).status_code
+        == 404
+    )
+    assert (
+        client.get(f"/api/v1/ai/customers/missing/brief?as_of={as_of}").status_code
+        == 404
+    )
+
+    # Seed customer + subscription
+    client.post("/api/v1/customers", json=_customer_payload("cus-1"))
+    client.post(
+        "/api/v1/subscriptions",
+        json=_subscription_payload("sub-1", "cus-1", "monthly", "500.00"),
+    )
+
+    # Validation errors -> 422
+    assert (
+        client.post(
+            "/api/v1/ai/ask",
+            json={"customer_id": "cus-1", "question": "   ", "as_of": as_of},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/v1/ai/ask",
+            json={"customer_id": "cus-1", "question": "x" * 1001, "as_of": as_of},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/v1/ai/ask",
+            json={
+                "customer_id": "cus-1",
+                "question": "Status?",
+                "as_of": "2026-04-15T12:00:00",
+            },
+        ).status_code
+        == 422
+    )
+
+    # Fallback mode when get_llm_client returns None
+    app.dependency_overrides[get_llm_client] = lambda: None
+    ask_fb = client.post(
+        "/api/v1/ai/ask",
+        json={
+            "customer_id": "cus-1",
+            "question": "What is their MRR?",
+            "as_of": as_of,
+        },
+    )
+    assert ask_fb.status_code == 200
+    assert ask_fb.json()["mode"] == "fallback"
+    assert ask_fb.json()["fallback_reason"] == "llm_unconfigured"
+    assert "$500.00" in ask_fb.json()["answer"]
+
+    brief_fb = client.get(f"/api/v1/ai/customers/cus-1/brief?as_of={as_of}")
+    assert brief_fb.status_code == 200
+    assert brief_fb.json()["mode"] == "fallback"
+    assert brief_fb.json()["fallback_reason"] == "llm_unconfigured"
+
+    # Mocked LLM mode stripping hallucinated source citations
+    class FakeLLM:
+        def generate_json(self, prompt: str) -> str:
+            if "<USER_QUESTION>\n" in prompt:
+                return json.dumps(
+                    {
+                        "answer": "MRR is $500.00.",
+                        "key_metrics": {"active_mrr": "500.00"},
+                        "sources": ["subscription:sub-1", "ticket:tkt-fake"],
+                    }
+                )
+            return json.dumps(
+                {
+                    "executive_summary": "Acme Corp is healthy.",
+                    "risk_highlights": [],
+                    "recommended_actions": ["Maintain monitoring."],
+                    "key_metrics": {"health_score": "100"},
+                    "sources": ["customer:cus-1", "ticket:tkt-fake"],
+                }
+            )
+
+    app.dependency_overrides[get_llm_client] = lambda: FakeLLM()
+    ask_llm = client.post(
+        "/api/v1/ai/ask",
+        json={"customer_id": "cus-1", "question": "MRR?", "as_of": as_of},
+    )
+    assert ask_llm.status_code == 200
+    assert ask_llm.json()["mode"] == "llm"
+    assert ask_llm.json()["fallback_reason"] is None
+    assert ask_llm.json()["sources"] == ["subscription:sub-1"]
+
+    brief_llm = client.get(f"/api/v1/ai/customers/cus-1/brief?as_of={as_of}")
+    assert brief_llm.status_code == 200
+    assert brief_llm.json()["mode"] == "llm"
+    assert brief_llm.json()["sources"] == ["customer:cus-1"]
 
