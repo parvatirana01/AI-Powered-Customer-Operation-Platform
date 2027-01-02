@@ -4,15 +4,35 @@
 
 Customer operations teams juggle support tickets, billing inquiries, account issues, and recurring escalations across disconnected tools. Manually triaging requests, spotting trends, and checking service health slows response times and obscures root causes. This platform aims to provide a reliable, testable foundation for automating customer operations workflows and turning operational signals into actionable intelligence.
 
-## Current Milestone: Milestone 6 — REST API (FastAPI)
+## Current Milestone: Milestone 7 — Automation & Alerting
 
-Milestones 1–5 built the foundation, domain models, CSV/JSON ingestion, deterministic health scoring engine, and SQLAlchemy/Alembic persistence layer. Milestone 6 exposes the full platform over a typed FastAPI REST API with strict decimal/UTC validation and interactive OpenAPI docs:
+Milestones 1–6 built the foundation, domain models, CSV/JSON ingestion, deterministic health scoring engine, SQLAlchemy/Alembic persistence layer, and FastAPI REST API. Milestone 7 adds idempotent alert evaluation, pluggable notification delivery, and background dispatch:
 
-- `app/main.py`: FastAPI app, `DomainError` → `422` handler, `GET /health`, and `/api/v1` router
-- `app/api/deps.py`: `get_db()` session lifecycle dependency
-- `app/api/schemas.py`: Pydantic v2 schemas serializing money/metrics as strings and rejecting raw JSON floats/booleans
-- `app/api/routes.py`: customer, subscription, ticket, metric, health evaluation, snapshot history, and portfolio endpoints
-- `tests/test_api.py`: `TestClient` suite using `app.dependency_overrides[get_db]` against in-memory SQLite (`StaticPool`)
+- `app/automation/models.py`: `AutomationStatus` (`pending`, `sent`, `skipped`, `failed`), frozen `AutomationEvent`, and `AutomationRecord`
+- `app/automation/rules.py`: pure trigger evaluator (`evaluate_alert_events`) and `dedupe_key` builders
+- `app/automation/notifiers.py`: `AlertNotifier` protocol, `LoggingNotifier`, `WebhookNotifier`, and `build_notifier_from_env()`
+- `app/automation/service.py`: flush-only `evaluate_and_queue_alerts` and isolated `dispatch_automation_events`
+- `app/db/repositories.py`: savepoint-safe `record_automation_event`, `update_automation_status`, and `list_automation_logs`
+- `tests/test_automation.py` & `tests/test_automation_dispatch.py`: rule, idempotency, webhook (`httpx.MockTransport`), failure isolation, and API dispatch tests
+
+### Milestone 7 Alert Rules & Deduplication
+
+- **Trigger Rules:**
+  - `health_critical_alert`: fires when `report.score < 60` (`MEDIUM_RISK_THRESHOLD`).
+  - `p1_sla_breach_alert`: fires once per currently open/in-progress **P1** ticket exceeding its 4-hour SLA belonging to that customer (breached P2/P3/P4 and resolved P1 tickets do not trigger it).
+- **`dedupe_key` Formats (Two-Layer Idempotency):**
+  - Health critical: `health_critical:{customer_id}:{YYYY-MM-DD}` (one alert per customer per UTC day).
+  - P1 SLA breach: `p1_sla_breach:{customer_id}:{ticket_id}` (one alert per ticket lifetime).
+  - Backed by a fast-path `SELECT` **and** a `UniqueConstraint("dedupe_key")` inside a savepoint (`session.begin_nested()`), keeping outer transactions safe during concurrent inserts.
+- **Webhook Config (`.env.example`):**
+  - `ALERT_WEBHOOK_URL`: optional POST destination. When unset or blank, falls back to `LoggingNotifier` (no network calls).
+  - `ALERT_WEBHOOK_TIMEOUT_SECONDS`: HTTP timeout in seconds (default `5`).
+- **Automation Endpoints:**
+  - `POST /api/v1/automation/evaluate` (`202`, optional `as_of`, `metric_name`): commits `PENDING` rows synchronously, schedules background delivery only when new events were queued, and returns `{queued_count, skipped_count, events}`.
+  - `GET /api/v1/automation/logs` (optional `customer_id`, `status`): lists persisted automation logs ordered deterministically by `(created_at, id)`.
+- **`BackgroundTasks` Trade-off:**
+  - Uses a **fresh DB session** via `session_factory` (never the request-scoped `Depends(get_db)` session, which FastAPI closes once headers send).
+  - In-process `BackgroundTasks` keeps the demo lightweight with fast `202` responses, but pending tasks are **volatile** (lost on restart) with no built-in retries or dead-letter queue. For production SLA alerting, swap dispatch to a durable queue (Celery, RQ, or Cloud Tasks).
 
 ### Milestone 6 API Endpoints
 
@@ -32,6 +52,8 @@ Milestones 1–5 built the foundation, domain models, CSV/JSON ingestion, determ
 | `POST` | `/api/v1/customers/{customer_id}/health/snapshots` | Evaluate and persist idempotently (`201` new, `200` replay) |
 | `GET` | `/api/v1/customers/{customer_id}/health/history` | Chronological saved snapshots |
 | `GET` | `/api/v1/portfolio/health` | Ranked portfolio (`CRITICAL` → `LOW`, MRR desc, ID asc) |
+| `POST` | `/api/v1/automation/evaluate` | `202`; commits `PENDING` alerts & schedules background dispatch |
+| `GET` | `/api/v1/automation/logs` | Optional `?customer_id=` and `?status=` filters |
 
 ### Running the API Server
 
@@ -136,6 +158,12 @@ python -m app.intelligence.cli
 │   │   ├── deps.py
 │   │   ├── routes.py
 │   │   └── schemas.py
+│   ├── automation/
+│   │   ├── __init__.py
+│   │   ├── models.py
+│   │   ├── notifiers.py
+│   │   ├── rules.py
+│   │   └── service.py
 │   ├── db/
 │   │   ├── __init__.py
 │   │   ├── config.py
@@ -165,6 +193,8 @@ python -m app.intelligence.cli
 │   └── versions/
 ├── tests/
 │   ├── test_api.py
+│   ├── test_automation.py
+│   ├── test_automation_dispatch.py
 │   ├── test_db_repositories.py
 │   ├── test_db_schema.py
 │   ├── test_domain.py

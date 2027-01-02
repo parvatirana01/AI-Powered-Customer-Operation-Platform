@@ -1,11 +1,14 @@
 from collections.abc import Generator
 
+from pathlib import Path
+
 from fastapi.testclient import TestClient
 import pytest
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.api.deps import get_db
+from app.api.deps import get_db, get_notifier, get_session_factory
+from app.automation.models import AutomationEvent
 from app.db.models import Base
 from app.db.session import create_db_engine
 from app.health import get_health_status
@@ -396,4 +399,175 @@ def test_customer_health_snapshots_history_and_portfolio_ranking(
     portfolio = client.get(f"/api/v1/portfolio/health?as_of={as_of}&metric_name=active_seats")
     assert portfolio.status_code == 200
     assert [r["customer_id"] for r in portfolio.json()] == ["cus-risk", "cus-healthy"]
+
+
+def test_api_evaluate_queues_dispatches_and_dedupes_on_repeat(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "api_automation.db"
+    db_engine = create_db_engine(f"sqlite:///{db_file.as_posix()}")
+    Base.metadata.create_all(db_engine)
+    session_factory = sessionmaker(
+        bind=db_engine, autoflush=False, expire_on_commit=False
+    )
+    dispatched: list[str] = []
+
+    class RecordingNotifier:
+        def send(self, event: AutomationEvent) -> None:
+            dispatched.append(event.dedupe_key)
+
+    def override_get_db() -> Generator[Session, None, None]:
+        db = session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_session_factory] = lambda: session_factory
+    app.dependency_overrides[get_notifier] = lambda: RecordingNotifier()
+
+    try:
+        with TestClient(app) as file_client:
+            # Empty DB -> queued_count == 0, notifier never invoked
+            empty = file_client.post(
+                "/api/v1/automation/evaluate?as_of=2026-04-15T12:00:00Z"
+            )
+            assert empty.status_code == 202
+            assert empty.json() == {"queued_count": 0, "skipped_count": 0, "events": []}
+            assert dispatched == []
+
+            # Non-UTC as_of -> 422
+            bad_tz = file_client.post(
+                "/api/v1/automation/evaluate?as_of=2026-04-15T12:00:00"
+            )
+            assert bad_tz.status_code == 422
+
+            # Seed a critical customer with breached P1 and severe usage drop
+            file_client.post("/api/v1/customers", json=_customer_payload("cus-1"))
+            file_client.post(
+                "/api/v1/subscriptions",
+                json=_subscription_payload("sub-1", "cus-1", "monthly", "500.00"),
+            )
+            file_client.post(
+                "/api/v1/tickets",
+                json=_ticket_payload(
+                    "tkt-1", "cus-1", created_at="2026-04-15T06:00:00Z"
+                ),
+            )
+            file_client.post(
+                "/api/v1/metrics",
+                json={
+                    "customer_id": "cus-1",
+                    "metric_name": "active_seats",
+                    "value": 100,
+                    "recorded_at": "2026-04-05T12:00:00Z",
+                },
+            )
+            file_client.post(
+                "/api/v1/metrics",
+                json={
+                    "customer_id": "cus-1",
+                    "metric_name": "active_seats",
+                    "value": 40,
+                    "recorded_at": "2026-04-13T12:00:00Z",
+                },
+            )
+
+            # First evaluate -> 202, 2 events queued & dispatched to SENT via fresh session
+            first = file_client.post(
+                "/api/v1/automation/evaluate?as_of=2026-04-15T12:00:00Z&metric_name=active_seats"
+            )
+            assert first.status_code == 202
+            first_body = first.json()
+            assert first_body["queued_count"] == 2
+            assert first_body["skipped_count"] == 0
+            assert len(dispatched) == 2
+
+            logs = file_client.get("/api/v1/automation/logs?status=sent")
+            assert logs.status_code == 200
+            assert len(logs.json()) == 2
+            assert all(row["status"] == "sent" for row in logs.json())
+
+            # Repeat on the same UTC day -> queued_count=0, skipped_count=2, no re-dispatch
+            second = file_client.post(
+                "/api/v1/automation/evaluate?as_of=2026-04-15T18:00:00Z&metric_name=active_seats"
+            )
+            assert second.status_code == 202
+            assert second.json()["queued_count"] == 0
+            assert second.json()["skipped_count"] == 2
+            assert len(dispatched) == 2
+    finally:
+        app.dependency_overrides.clear()
+        db_engine.dispose()
+
+
+def test_api_automation_logs_filters(tmp_path: Path) -> None:
+    db_file = tmp_path / "api_logs.db"
+    db_engine = create_db_engine(f"sqlite:///{db_file.as_posix()}")
+    Base.metadata.create_all(db_engine)
+    session_factory = sessionmaker(
+        bind=db_engine, autoflush=False, expire_on_commit=False
+    )
+
+    class FailingNotifier:
+        def send(self, event: AutomationEvent) -> None:
+            raise RuntimeError("webhook down")
+
+    def override_get_db() -> Generator[Session, None, None]:
+        db = session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_session_factory] = lambda: session_factory
+    app.dependency_overrides[get_notifier] = lambda: FailingNotifier()
+
+    try:
+        with TestClient(app) as file_client:
+            file_client.post("/api/v1/customers", json=_customer_payload("cus-1"))
+            file_client.post("/api/v1/customers", json=_customer_payload("cus-2"))
+            file_client.post(
+                "/api/v1/subscriptions",
+                json=_subscription_payload("sub-1", "cus-1", "monthly", "200.00"),
+            )
+            file_client.post(
+                "/api/v1/tickets",
+                json=_ticket_payload(
+                    "tkt-1", "cus-1", created_at="2026-04-15T06:00:00Z"
+                ),
+            )
+            file_client.post(
+                "/api/v1/automation/evaluate?as_of=2026-04-15T12:00:00Z"
+            )
+
+            # Invalid status -> 422
+            assert (
+                file_client.get("/api/v1/automation/logs?status=bogus").status_code
+                == 422
+            )
+
+            # Filter by customer_id and status=failed (active sub keeps score at 65,
+            # so only the P1 SLA breach fires)
+            filtered = file_client.get(
+                "/api/v1/automation/logs?customer_id=cus-1&status=failed"
+            )
+            assert filtered.status_code == 200
+            rows = filtered.json()
+            assert len(rows) == 1
+            assert rows[0]["customer_id"] == "cus-1"
+            assert rows[0]["action_type"] == "p1_sla_breach_alert"
+            assert rows[0]["status"] == "failed"
+
+            assert (
+                file_client.get(
+                    "/api/v1/automation/logs?customer_id=cus-2"
+                ).json()
+                == []
+            )
+    finally:
+        app.dependency_overrides.clear()
+        db_engine.dispose()
 

@@ -4,6 +4,7 @@ from typing import Any
 
 from pydantic import BaseModel, field_serializer, field_validator
 
+from app.automation.models import AutomationRecord, AutomationStatus
 from app.domain.models import (
     BillingCycle,
     Customer,
@@ -198,3 +199,31 @@ class HealthReportResponse(BaseModel):
 class HealthSnapshotSaveResponse(BaseModel):
     created: bool
     report: HealthReportResponse
+
+
+class AutomationLogResponse(BaseModel):
+    id: int
+    customer_id: str
+    dedupe_key: str
+    action_type: str
+    status: AutomationStatus
+    payload: dict[str, Any]
+    created_at: datetime
+
+    @classmethod
+    def from_domain(cls, record: AutomationRecord) -> "AutomationLogResponse":
+        return cls(
+            id=record.id,
+            customer_id=record.customer_id,
+            dedupe_key=record.dedupe_key,
+            action_type=record.action_type,
+            status=record.status,
+            payload=record.payload,
+            created_at=record.created_at,
+        )
+
+
+class AutomationEvaluateResponse(BaseModel):
+    queued_count: int
+    skipped_count: int
+    events: list[AutomationLogResponse]
