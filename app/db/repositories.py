@@ -5,9 +5,16 @@ import json
 from pathlib import Path
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.automation.models import (
+    AutomationEvent,
+    AutomationRecord,
+    AutomationStatus,
+)
 from app.db.models import (
+    AutomationLogRow,
     CustomerRow,
     HealthSnapshotRow,
     SubscriptionRow,
@@ -307,6 +314,98 @@ def list_health_history(session: Session, customer_id: str) -> list[HealthReport
         .order_by(HealthSnapshotRow.as_of, HealthSnapshotRow.id)
     ).all()
     return [_snapshot_row_to_report(row) for row in rows]
+
+
+# --- Automation log mappers & repository ---
+
+
+def _row_to_automation_record(row: AutomationLogRow) -> AutomationRecord:
+    return AutomationRecord(
+        id=row.id,
+        customer_id=row.customer_id,
+        dedupe_key=row.dedupe_key,
+        action_type=row.action_type,
+        status=AutomationStatus(row.status),
+        payload=json.loads(row.payload),
+        created_at=_as_utc(row.created_at),
+    )
+
+
+def record_automation_event(
+    session: Session,
+    event: AutomationEvent,
+    status: AutomationStatus = AutomationStatus.PENDING,
+) -> tuple[AutomationRecord, bool]:
+    """Persist an AutomationEvent idempotently keyed by dedupe_key.
+
+    Uses a lookup fast-path plus a savepoint (`begin_nested`) catching
+    `IntegrityError` so concurrent inserts race safely without poisoning the
+    outer transaction. Flush-only (caller owns commit/rollback).
+    """
+    existing = session.scalar(
+        select(AutomationLogRow).where(
+            AutomationLogRow.dedupe_key == event.dedupe_key
+        )
+    )
+    if existing is not None:
+        return _row_to_automation_record(existing), False
+
+    row = AutomationLogRow(
+        customer_id=event.customer_id,
+        dedupe_key=event.dedupe_key,
+        action_type=event.action_type,
+        status=status.value,
+        payload=json.dumps(event.payload),
+        created_at=_as_utc(event.created_at),
+    )
+    try:
+        with session.begin_nested():
+            session.add(row)
+            session.flush()
+    except IntegrityError:
+        existing = session.scalar(
+            select(AutomationLogRow).where(
+                AutomationLogRow.dedupe_key == event.dedupe_key
+            )
+        )
+        if existing is None:
+            raise
+        return _row_to_automation_record(existing), False
+
+    return _row_to_automation_record(row), True
+
+
+def update_automation_status(
+    session: Session,
+    dedupe_key: str,
+    status: AutomationStatus,
+) -> AutomationRecord | None:
+    """Update the status of an automation log entry by dedupe_key (flush-only)."""
+    row = session.scalar(
+        select(AutomationLogRow).where(AutomationLogRow.dedupe_key == dedupe_key)
+    )
+    if row is None:
+        return None
+    row.status = status.value
+    session.flush()
+    return _row_to_automation_record(row)
+
+
+def list_automation_logs(
+    session: Session,
+    customer_id: str | None = None,
+    status: AutomationStatus | None = None,
+) -> list[AutomationRecord]:
+    """List automation log records deterministically ordered by (created_at, id)."""
+    stmt = select(AutomationLogRow).order_by(
+        AutomationLogRow.created_at, AutomationLogRow.id
+    )
+    if customer_id is not None:
+        stmt = stmt.where(AutomationLogRow.customer_id == customer_id)
+    if status is not None:
+        stmt = stmt.where(AutomationLogRow.status == status.value)
+    rows = session.scalars(stmt).all()
+    return [_row_to_automation_record(row) for row in rows]
 
 
 # --- Idempotent CSV seeding ---

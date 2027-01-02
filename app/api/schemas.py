@@ -4,6 +4,8 @@ from typing import Any
 
 from pydantic import BaseModel, field_serializer, field_validator
 
+from app.ai.models import AskAnswer, CustomerBrief, GenerationMode
+from app.automation.models import AutomationRecord, AutomationStatus
 from app.domain.models import (
     BillingCycle,
     Customer,
@@ -198,3 +200,106 @@ class HealthReportResponse(BaseModel):
 class HealthSnapshotSaveResponse(BaseModel):
     created: bool
     report: HealthReportResponse
+
+
+class AutomationLogResponse(BaseModel):
+    id: int
+    customer_id: str
+    dedupe_key: str
+    action_type: str
+    status: AutomationStatus
+    payload: dict[str, Any]
+    created_at: datetime
+
+    @classmethod
+    def from_domain(cls, record: AutomationRecord) -> "AutomationLogResponse":
+        return cls(
+            id=record.id,
+            customer_id=record.customer_id,
+            dedupe_key=record.dedupe_key,
+            action_type=record.action_type,
+            status=record.status,
+            payload=record.payload,
+            created_at=record.created_at,
+        )
+
+
+class AutomationEvaluateResponse(BaseModel):
+    queued_count: int
+    skipped_count: int
+    events: list[AutomationLogResponse]
+
+
+class AskRequest(BaseModel):
+    customer_id: str
+    question: str
+    as_of: datetime | None = None
+    metric_name: str | None = None
+
+    @field_validator("customer_id", mode="before")
+    @classmethod
+    def strip_customer_id(cls, value: Any) -> Any:
+        if not isinstance(value, str):
+            raise ValueError("customer_id must be a string")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("customer_id must not be blank")
+        return cleaned
+
+    @field_validator("question", mode="before")
+    @classmethod
+    def strip_and_bound_question(cls, value: Any) -> Any:
+        if not isinstance(value, str):
+            raise ValueError("question must be a string")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("question must not be blank")
+        if len(cleaned) > 1000:
+            raise ValueError("question must be at most 1000 characters")
+        return cleaned
+
+
+class AskResponse(BaseModel):
+    customer_id: str
+    question: str
+    answer: str
+    key_metrics: dict[str, str]
+    sources: list[str]
+    mode: GenerationMode
+    fallback_reason: str | None
+
+    @classmethod
+    def from_domain(cls, answer: AskAnswer) -> "AskResponse":
+        return cls(
+            customer_id=answer.customer_id,
+            question=answer.question,
+            answer=answer.answer,
+            key_metrics=answer.key_metrics,
+            sources=list(answer.sources),
+            mode=answer.mode,
+            fallback_reason=answer.fallback_reason,
+        )
+
+
+class CustomerBriefResponse(BaseModel):
+    customer_id: str
+    executive_summary: str
+    risk_highlights: list[str]
+    recommended_actions: list[str]
+    key_metrics: dict[str, str]
+    sources: list[str]
+    mode: GenerationMode
+    fallback_reason: str | None
+
+    @classmethod
+    def from_domain(cls, brief: CustomerBrief) -> "CustomerBriefResponse":
+        return cls(
+            customer_id=brief.customer_id,
+            executive_summary=brief.executive_summary,
+            risk_highlights=list(brief.risk_highlights),
+            recommended_actions=list(brief.recommended_actions),
+            key_metrics=brief.key_metrics,
+            sources=list(brief.sources),
+            mode=brief.mode,
+            fallback_reason=brief.fallback_reason,
+        )

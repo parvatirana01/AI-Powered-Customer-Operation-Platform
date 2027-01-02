@@ -4,15 +4,79 @@
 
 Customer operations teams juggle support tickets, billing inquiries, account issues, and recurring escalations across disconnected tools. Manually triaging requests, spotting trends, and checking service health slows response times and obscures root causes. This platform aims to provide a reliable, testable foundation for automating customer operations workflows and turning operational signals into actionable intelligence.
 
-## Current Milestone: Milestone 6 — REST API (FastAPI)
+## Current Milestone: Milestone 8 — AI Customer Ops Assistant
 
-Milestones 1–5 built the foundation, domain models, CSV/JSON ingestion, deterministic health scoring engine, and SQLAlchemy/Alembic persistence layer. Milestone 6 exposes the full platform over a typed FastAPI REST API with strict decimal/UTC validation and interactive OpenAPI docs:
+All 8 milestones are complete: foundation (`app/health.py`), pure domain models, fault-tolerant CSV/JSON ingestion, deterministic health scoring & portfolio CLI, SQLAlchemy 2.0/Alembic persistence, FastAPI REST API, idempotent automation & alerting, and a grounded AI assistant with strict JSON validation and deterministic fallback:
 
-- `app/main.py`: FastAPI app, `DomainError` → `422` handler, `GET /health`, and `/api/v1` router
-- `app/api/deps.py`: `get_db()` session lifecycle dependency
-- `app/api/schemas.py`: Pydantic v2 schemas serializing money/metrics as strings and rejecting raw JSON floats/booleans
-- `app/api/routes.py`: customer, subscription, ticket, metric, health evaluation, snapshot history, and portfolio endpoints
-- `tests/test_api.py`: `TestClient` suite using `app.dependency_overrides[get_db]` against in-memory SQLite (`StaticPool`)
+- `app/ai/models.py`: `GenerationMode` (`llm`, `fallback`), frozen `CustomerContext`, `AskAnswer`, and `CustomerBrief`
+- `app/ai/context.py`: bounded DB context assembly (`MAX_TICKETS=10`, `MAX_USAGE_METRICS=20`, `MAX_AUTOMATION_LOGS=10`) + deterministic JSON serializer
+- `app/ai/prompts.py`: XML-delimited, anti-injection prompts with explicit JSON output contracts
+- `app/ai/fallback.py`: deterministic keyword-routed Q&A and tailored executive briefs when the LLM is unavailable
+- `app/ai/client.py`: zero-SDK `OpenAICompatibleLLMClient` using `httpx` JSON mode (`build_llm_client_from_env()`)
+- `app/ai/service.py`: Pydantic-validated orchestration (`answer_customer_question`, `generate_customer_brief`) with citation anchoring and safe fallback logging
+- `tests/test_ai_core.py` & `tests/test_ai_service.py`: core context/prompt/fallback tests plus offline `httpx.MockTransport` and failure-reason tests
+
+### Grounding, Anti-Injection & Fallback Flow
+
+1. `build_customer_context(...)` fetches bounded newest-first records, computes deterministic health metrics via `evaluate_customer_health(...)`, and builds deduplicated `sources`.
+2. `build_ask_prompt` / `build_brief_prompt` wrap serialized JSON inside `<CUSTOMER_CONTEXT_JSON>` (and user input inside `<USER_QUESTION>`), instructing the model to treat them as **untrusted data**, forbid fabrication, and output valid JSON only.
+3. The LLM response is parsed with `json.loads(...)` and validated through private Pydantic v2 models (`_LLMAskPayload`, `_LLMBriefPayload`).
+4. Returned `sources` are intersected with real `context.sources` so hallucinated ticket/subscription IDs can never leak into API responses.
+5. Any failure falls back cleanly to `app/ai/fallback.py` without exposing API keys or raw upstream bodies:
+
+| `fallback_reason` | Cause |
+| --- | --- |
+| `llm_unconfigured` | `LLM_API_KEY` unset or blank |
+| `llm_timeout` | Upstream request exceeded `LLM_TIMEOUT_SECONDS` |
+| `llm_http_error` | Non-2xx response (e.g., HTTP `429` or `500`) |
+| `llm_invalid_output` | Malformed JSON, empty response, or schema validation failure |
+| `llm_error` | Any other unexpected client error |
+
+### LLM Environment Variables (Optional — see `.env.example`)
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `LLM_API_KEY` | *(unset → fallback)* | Bearer API key for OpenAI-compatible endpoint |
+| `LLM_MODEL` | `gpt-4o-mini` | Model identifier |
+| `LLM_BASE_URL` | `https://api.openai.com/v1` | Base URL (`POST /chat/completions`) |
+| `LLM_TIMEOUT_SECONDS` | `15` | Positive finite request timeout |
+
+### Demo in 30 Seconds
+
+```powershell
+# 1. Activate venv & install deps
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+
+# 2. Run the full offline test suite
+python -m pytest -v
+
+# 3. Run the deterministic portfolio summary CLI on sample CSV data
+python -m app.intelligence.cli
+
+# 4. Apply migrations & start the FastAPI server (Swagger UI at /docs)
+alembic upgrade head
+uvicorn app.main:app --reload
+```
+
+### Milestone 7 Alert Rules & Deduplication
+
+- **Trigger Rules:**
+  - `health_critical_alert`: fires when `report.score < 60` (`MEDIUM_RISK_THRESHOLD`).
+  - `p1_sla_breach_alert`: fires once per currently open/in-progress **P1** ticket exceeding its 4-hour SLA belonging to that customer (breached P2/P3/P4 and resolved P1 tickets do not trigger it).
+- **`dedupe_key` Formats (Two-Layer Idempotency):**
+  - Health critical: `health_critical:{customer_id}:{YYYY-MM-DD}` (one alert per customer per UTC day).
+  - P1 SLA breach: `p1_sla_breach:{customer_id}:{ticket_id}` (one alert per ticket lifetime).
+  - Backed by a fast-path `SELECT` **and** a `UniqueConstraint("dedupe_key")` inside a savepoint (`session.begin_nested()`), keeping outer transactions safe during concurrent inserts.
+- **Webhook Config (`.env.example`):**
+  - `ALERT_WEBHOOK_URL`: optional POST destination. When unset or blank, falls back to `LoggingNotifier` (no network calls).
+  - `ALERT_WEBHOOK_TIMEOUT_SECONDS`: HTTP timeout in seconds (default `5`).
+- **Automation Endpoints:**
+  - `POST /api/v1/automation/evaluate` (`202`, optional `as_of`, `metric_name`): commits `PENDING` rows synchronously, schedules background delivery only when new events were queued, and returns `{queued_count, skipped_count, events}`.
+  - `GET /api/v1/automation/logs` (optional `customer_id`, `status`): lists persisted automation logs ordered deterministically by `(created_at, id)`.
+- **`BackgroundTasks` Trade-off:**
+  - Uses a **fresh DB session** via `session_factory` (never the request-scoped `Depends(get_db)` session, which FastAPI closes once headers send).
+  - In-process `BackgroundTasks` keeps the demo lightweight with fast `202` responses, but pending tasks are **volatile** (lost on restart) with no built-in retries or dead-letter queue. For production SLA alerting, swap dispatch to a durable queue (Celery, RQ, or Cloud Tasks).
 
 ### Milestone 6 API Endpoints
 
@@ -32,6 +96,10 @@ Milestones 1–5 built the foundation, domain models, CSV/JSON ingestion, determ
 | `POST` | `/api/v1/customers/{customer_id}/health/snapshots` | Evaluate and persist idempotently (`201` new, `200` replay) |
 | `GET` | `/api/v1/customers/{customer_id}/health/history` | Chronological saved snapshots |
 | `GET` | `/api/v1/portfolio/health` | Ranked portfolio (`CRITICAL` → `LOW`, MRR desc, ID asc) |
+| `POST` | `/api/v1/automation/evaluate` | `202`; commits `PENDING` alerts & schedules background dispatch |
+| `GET` | `/api/v1/automation/logs` | Optional `?customer_id=` and `?status=` filters |
+| `POST` | `/api/v1/ai/ask` | `200`, `404` missing customer, `422` invalid/blank question |
+| `GET` | `/api/v1/ai/customers/{customer_id}/brief` | `200`, `404` missing customer (optional `as_of`, `metric_name`) |
 
 ### Running the API Server
 
@@ -131,11 +199,25 @@ python -m app.intelligence.cli
 │   ├── __init__.py
 │   ├── health.py
 │   ├── main.py
+│   ├── ai/
+│   │   ├── __init__.py
+│   │   ├── client.py
+│   │   ├── context.py
+│   │   ├── fallback.py
+│   │   ├── models.py
+│   │   ├── prompts.py
+│   │   └── service.py
 │   ├── api/
 │   │   ├── __init__.py
 │   │   ├── deps.py
 │   │   ├── routes.py
 │   │   └── schemas.py
+│   ├── automation/
+│   │   ├── __init__.py
+│   │   ├── models.py
+│   │   ├── notifiers.py
+│   │   ├── rules.py
+│   │   └── service.py
 │   ├── db/
 │   │   ├── __init__.py
 │   │   ├── config.py
@@ -164,7 +246,11 @@ python -m app.intelligence.cli
 │   ├── env.py
 │   └── versions/
 ├── tests/
+│   ├── test_ai_core.py
+│   ├── test_ai_service.py
 │   ├── test_api.py
+│   ├── test_automation.py
+│   ├── test_automation_dispatch.py
 │   ├── test_db_repositories.py
 │   ├── test_db_schema.py
 │   ├── test_domain.py

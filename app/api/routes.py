@@ -1,10 +1,24 @@
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
-from sqlalchemy.orm import Session
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Response,
+    status,
+)
+from sqlalchemy.orm import Session, sessionmaker
 
-from app.api.deps import get_db
+from app.ai.client import LLMClient
+from app.ai.service import answer_customer_question, generate_customer_brief
+from app.api.deps import get_db, get_llm_client, get_notifier, get_session_factory
 from app.api.schemas import (
+    AskRequest,
+    AskResponse,
+    AutomationEvaluateResponse,
+    AutomationLogResponse,
+    CustomerBriefResponse,
     CustomerCreate,
     CustomerResponse,
     HealthReportResponse,
@@ -16,11 +30,18 @@ from app.api.schemas import (
     UsageMetricCreate,
     UsageMetricResponse,
 )
+from app.automation.models import AutomationStatus
+from app.automation.notifiers import AlertNotifier
+from app.automation.service import (
+    dispatch_automation_events,
+    evaluate_and_queue_alerts,
+)
 from app.db.repositories import (
     add_usage_metric,
     get_customer,
     get_subscription,
     get_ticket,
+    list_automation_logs,
     list_customers,
     list_health_history,
     list_subscriptions,
@@ -326,3 +347,110 @@ def get_portfolio_health(
         metric_name=metric_name,
     )
     return [HealthReportResponse.from_domain(report) for report in reports]
+
+
+@router.post(
+    "/automation/evaluate",
+    response_model=AutomationEvaluateResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def evaluate_automation_alerts(
+    background_tasks: BackgroundTasks,
+    as_of: datetime | None = None,
+    metric_name: str | None = None,
+    db: Session = Depends(get_db),
+    session_factory: sessionmaker[Session] = Depends(get_session_factory),
+    notifier: AlertNotifier = Depends(get_notifier),
+) -> AutomationEvaluateResponse:
+    eval_as_of = _resolve_as_of(as_of)
+    result = evaluate_and_queue_alerts(
+        db=db, as_of=eval_as_of, metric_name=metric_name
+    )
+    # Commit PENDING rows before scheduling background delivery so the fresh
+    # session inside dispatch_automation_events can read and update them.
+    db.commit()
+
+    if result.created_events:
+        background_tasks.add_task(
+            dispatch_automation_events,
+            session_factory,
+            result.created_events,
+            notifier,
+        )
+
+    return AutomationEvaluateResponse(
+        queued_count=len(result.created_records),
+        skipped_count=result.skipped_count,
+        events=[
+            AutomationLogResponse.from_domain(record)
+            for record in result.created_records
+        ],
+    )
+
+
+@router.get(
+    "/automation/logs",
+    response_model=list[AutomationLogResponse],
+)
+def get_automation_logs(
+    customer_id: str | None = None,
+    status: AutomationStatus | None = None,
+    db: Session = Depends(get_db),
+) -> list[AutomationLogResponse]:
+    return [
+        AutomationLogResponse.from_domain(record)
+        for record in list_automation_logs(
+            db, customer_id=customer_id, status=status
+        )
+    ]
+
+
+@router.post(
+    "/ai/ask",
+    response_model=AskResponse,
+)
+def ask_ai(
+    payload: AskRequest,
+    db: Session = Depends(get_db),
+    llm_client: LLMClient | None = Depends(get_llm_client),
+) -> AskResponse:
+    answer = answer_customer_question(
+        db=db,
+        customer_id=payload.customer_id,
+        question=payload.question,
+        as_of=_resolve_as_of(payload.as_of),
+        llm_client=llm_client,
+        metric_name=payload.metric_name,
+    )
+    if answer is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Customer '{payload.customer_id}' not found",
+        )
+    return AskResponse.from_domain(answer)
+
+
+@router.get(
+    "/ai/customers/{customer_id}/brief",
+    response_model=CustomerBriefResponse,
+)
+def get_ai_customer_brief(
+    customer_id: str,
+    as_of: datetime | None = None,
+    metric_name: str | None = None,
+    db: Session = Depends(get_db),
+    llm_client: LLMClient | None = Depends(get_llm_client),
+) -> CustomerBriefResponse:
+    brief = generate_customer_brief(
+        db=db,
+        customer_id=customer_id,
+        as_of=_resolve_as_of(as_of),
+        llm_client=llm_client,
+        metric_name=metric_name,
+    )
+    if brief is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Customer '{customer_id}' not found",
+        )
+    return CustomerBriefResponse.from_domain(brief)
